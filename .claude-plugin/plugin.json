@@ -1,7 +1,7 @@
 {
   "name": "langfuse-observability",
   "description": "The Langfuse x Claude Code Observability Plugin",
-  "version": "1.2.2",
+  "version": "1.2.2-koma.1",
   "author": {
     "name": "Langfuse"
   },
@@ -42,6 +42,12 @@
       "title": "Max characters per field",
       "description": "Truncate captured inputs/outputs to this many characters",
       "default": 20000
+    },
+    "CC_LANGFUSE_MAX_HISTORY_CHARS": {
+      "type": "number",
+      "title": "Max history characters per generation",
+      "description": "Cap the conversation history carried in each LLM call's input to this many characters; the most recent messages are kept and older ones are replaced by an 'omitted' marker. 0 turns the history off and each input shows only the new messages.",
+      "default": 200000
     },
     "CC_LANGFUSE_SKILL_TAGS": {
       "type": "boolean",

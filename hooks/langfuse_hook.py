@@ -46,6 +46,24 @@ try:
 except ValueError:
     MAX_CHARS = 20000
 
+DEFAULT_MAX_HISTORY_CHARS = 200000
+
+
+def parse_max_history_chars(raw: str) -> int:
+    """CC_LANGFUSE_MAX_HISTORY_CHARS: a non-negative integer, default otherwise."""
+    try:
+        value = int(float(raw))
+    except (TypeError, ValueError, OverflowError):
+        return DEFAULT_MAX_HISTORY_CHARS
+    return value if value >= 0 else DEFAULT_MAX_HISTORY_CHARS
+
+
+# Budget for the conversation history carried in each generation input.
+# 0 turns the history off: generation inputs keep the delta form.
+MAX_HISTORY_CHARS = parse_max_history_chars(
+    _opt("CC_LANGFUSE_MAX_HISTORY_CHARS") or str(DEFAULT_MAX_HISTORY_CHARS)
+)
+
 MAX_OPERATOR_TAGS = 20
 MAX_OPERATOR_TAG_CHARS = 200
 
@@ -2171,6 +2189,50 @@ class SessionHistory:
         return self.messages[:start_index]
 
 
+def history_message_chars(message: Any) -> int:
+    """Size of one history message as it is serialized into a generation input."""
+    return len(json.dumps(message, ensure_ascii=False, default=str))
+
+
+def bound_history(
+    messages: List[Dict[str, Any]],
+    pinned_index: int,
+    budget: int,
+) -> Tuple[List[Dict[str, Any]], int]:
+    """Keep the most recent messages that fit in budget characters.
+
+    Every generation input repeats the whole conversation, so an unbounded
+    history makes a session's stored inputs grow with turns x history. Walks
+    back from the newest message and stops at the first one that does not
+    fit; everything older is replaced by one system marker. The message at
+    pinned_index (the current turn's user message) is always kept, also when
+    it is older than the kept tail. Returns the input and the omitted count.
+    """
+    count = len(messages)
+    pinned = 0 <= pinned_index < count
+    used = history_message_chars(messages[pinned_index]) if pinned else 0
+    start = count
+    for index in range(count - 1, -1, -1):
+        if index != pinned_index:
+            size = history_message_chars(messages[index])
+            if used + size > budget:
+                break
+            used += size
+        start = index
+    if start == 0:
+        return list(messages), 0
+    kept = messages[start:]
+    if pinned and pinned_index < start:
+        kept = [messages[pinned_index], *kept]
+    omitted = count - len(kept)
+    marker = {
+        "role": "system",
+        "content": f"[{omitted} earlier message(s) omitted from this trace "
+                   f"to stay within CC_LANGFUSE_MAX_HISTORY_CHARS={budget}]",
+    }
+    return [marker, *kept], omitted
+
+
 def build_session_history(
     transcript_path: Path,
     task_id_to_tool_use_id: Optional[Dict[str, str]] = None,
@@ -2682,13 +2744,19 @@ def emit_turn_observations(langfuse: Langfuse, parent_otel_span: Any, turn: Turn
     With history_prefix set, each generation input is the conversation up to
     that point: the prefix, this turn's user message, and the earlier steps
     of this turn. Callers pass None when the history is not available,
-    and the inputs then keep the delta form.
+    and the inputs then keep the delta form, as they do when
+    CC_LANGFUSE_MAX_HISTORY_CHARS is 0. Otherwise each input is cut to that
+    budget by bound_history.
     """
     cursor = cursor if cursor is not None else fresh_cursor()
     user_text, _ = truncate_text(extract_text_from_content(get_content_from_row(turn.user_msg)))
     history_messages: Optional[List[Dict[str, Any]]] = None
+    user_message_index = -1
+    if MAX_HISTORY_CHARS == 0:
+        history_prefix = None
     if history_prefix is not None:
         history_messages = list(history_prefix)
+        user_message_index = len(history_messages)
         # Same shape as in build_turn_history_messages, so this turn sees its
         # own images the way later turns see them in the history.
         history_messages.append(
@@ -2747,8 +2815,14 @@ def emit_turn_observations(langfuse: Langfuse, parent_otel_span: Any, turn: Turn
             ready_async_tool_results,
         )
         if history_messages is not None:
-            generation_kwargs["input"] = list(history_messages)
-            generation_kwargs["metadata"]["history"] = {"messages": len(history_messages)}
+            bounded_input, omitted = bound_history(
+                history_messages, user_message_index, MAX_HISTORY_CHARS
+            )
+            generation_kwargs["input"] = bounded_input
+            history_metadata: Dict[str, Any] = {"messages": len(history_messages)}
+            if omitted:
+                history_metadata["omitted_messages"] = omitted
+            generation_kwargs["metadata"]["history"] = history_metadata
         generation_start_timestamp = previous_timestamp or assistant_timestamp
         # A generation is only complete when its emitted form cannot change
         # anymore and its tool spans can ship with it: (a) every tool_use of

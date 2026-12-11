@@ -58,6 +58,16 @@ secret key is held in your OS keychain, not in a file.
 `/plugin configure` also lists the optional settings, such as the user ID,
 debug logging, and image capture, with their defaults.
 
+## Generation History Size
+
+Each LLM call's input is the conversation up to that call, so a long session
+stores its history again with every generation. `CC_LANGFUSE_MAX_HISTORY_CHARS`
+(default `200000`) caps the history in one input: the most recent messages are
+kept, older ones are replaced by a single "earlier message(s) omitted" marker,
+and the generation's `history.omitted_messages` metadata records how many were
+dropped. The user message of the current turn is always kept. `0` turns the
+history off, and each input then shows only the messages new to that call.
+
 ## Updating
 
 Automatic updates are off for marketplaces outside Anthropic's, so you run the

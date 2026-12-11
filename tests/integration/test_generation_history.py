@@ -244,10 +244,11 @@ def test_history_keeps_images_at_their_turn(
     assert roots[1].kwargs["input"] == {"role": "user", "content": "Question 2?"}
 
 
-def test_history_has_no_length_limit(
+def test_history_within_the_default_budget_is_not_cut(
     hook_module, fake_langfuse, isolated_hook_state, tmp_path
 ):
-    # Long tool outputs used to be cut by a byte budget; nothing is dropped now.
+    # These tool outputs stay below CC_LANGFUSE_MAX_HISTORY_CHARS' default,
+    # so nothing is dropped although the history exceeds CC_LANGFUSE_MAX_CHARS.
     transcript = tmp_path / f"{SESSION}.jsonl"
     rows: list[dict[str, Any]] = []
     for index in (1, 2, 3, 4):
@@ -477,3 +478,112 @@ def test_a_tool_use_without_a_name_keeps_the_nested_shape_in_the_history(
     assert generation_inputs(fake_langfuse)[1][1]["tool_calls"] == [
         {"id": "toolu-x", "type": "function", "function": {"name": None}}
     ]
+
+
+# ----------------- CC_LANGFUSE_MAX_HISTORY_CHARS -----------------
+
+def long_tool_turn_rows(session_id: str, index: int, steps: int, output_chars: int) -> list[dict[str, Any]]:
+    """A turn with `steps` tool calls of output_chars each, then the answer."""
+    rows: list[dict[str, Any]] = [user_row(session_id, index, f"Question {index}?")]
+    for step in range(steps):
+        tool_use_id = f"toolu-{index}-{step}"
+        rows.append(assistant_row(session_id, index, [{"type": "tool_use", "id": tool_use_id,
+                                                       "name": "Read", "input": {}}], part=step))
+        rows.append(tool_result_row(session_id, index, tool_use_id, "x" * output_chars))
+    rows.append(assistant_row(session_id, index, [{"type": "text", "text": f"Answer {index}."}],
+                              part=steps))
+    return rows
+
+
+def kept_chars(hook_module: Any, messages: list[Any]) -> int:
+    return sum(hook_module.history_message_chars(m) for m in messages)
+
+
+def test_history_is_cut_to_max_history_chars(
+    hook_module, fake_langfuse, isolated_hook_state, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(hook_module, "MAX_HISTORY_CHARS", 5000)
+    transcript = tmp_path / f"{SESSION}.jsonl"
+    rows: list[dict[str, Any]] = []
+    for index in (1, 2, 3, 4):
+        rows.extend(long_tool_turn_rows(SESSION, index, steps=1, output_chars=2000))
+    write_rows(transcript, rows)
+
+    hook_module.emit_new_turns_from_transcript(
+        fake_langfuse, config_for(hook_module), SESSION, transcript
+    )
+
+    last = generations(fake_langfuse)[-1]
+    last_input = last.kwargs["input"]
+    history = last.kwargs["metadata"]["history"]
+    marker = last_input[0]
+    assert marker["role"] == "system"
+    assert f"{history['omitted_messages']} earlier message(s) omitted" in marker["content"]
+    # The kept tail fits the budget, ends with the newest message and keeps
+    # this turn's user message; the count still reports the whole history.
+    assert kept_chars(hook_module, last_input[1:]) <= 5000
+    assert {"role": "user", "content": "Question 4?"} in last_input
+    assert history["messages"] == len(last_input) - 1 + history["omitted_messages"]
+    # Turn 1 has nothing to cut.
+    first = generations(fake_langfuse)[0]
+    assert "omitted_messages" not in first.kwargs["metadata"]["history"]
+    assert first.kwargs["input"][0] == {"role": "user", "content": "Question 1?"}
+
+
+def test_history_cap_keeps_the_user_message_of_a_long_turn(
+    hook_module, fake_langfuse, isolated_hook_state, tmp_path, monkeypatch
+):
+    # One turn whose own tool steps exceed the budget: the oldest steps go,
+    # the user message that started the turn stays right after the marker.
+    monkeypatch.setattr(hook_module, "MAX_HISTORY_CHARS", 3000)
+    transcript = tmp_path / f"{SESSION}.jsonl"
+    write_rows(
+        transcript,
+        simple_turn_rows(SESSION, 1) + long_tool_turn_rows(SESSION, 2, steps=6, output_chars=1000),
+    )
+
+    hook_module.emit_new_turns_from_transcript(
+        fake_langfuse, config_for(hook_module), SESSION, transcript
+    )
+
+    last_input = generations(fake_langfuse)[-1].kwargs["input"]
+    assert last_input[0]["role"] == "system"
+    assert last_input[1] == {"role": "user", "content": "Question 2?"}
+    assert {"role": "user", "content": "Question 1?"} not in last_input
+    assert last_input[-1]["role"] == "tool"
+    assert kept_chars(hook_module, last_input[1:]) <= 3000
+
+
+def test_max_history_chars_zero_keeps_delta_inputs(
+    hook_module, fake_langfuse, isolated_hook_state, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(hook_module, "MAX_HISTORY_CHARS", 0)
+    transcript = tmp_path / f"{SESSION}.jsonl"
+    write_rows(transcript, simple_turn_rows(SESSION, 1) + simple_turn_rows(SESSION, 2))
+
+    hook_module.emit_new_turns_from_transcript(
+        fake_langfuse, config_for(hook_module), SESSION, transcript
+    )
+
+    inputs = generation_inputs(fake_langfuse)
+    assert inputs[0] == {"role": "user", "content": "Question 1?"}
+    assert inputs[1] == {"role": "user", "content": "Question 2?"}
+    for generation in generations(fake_langfuse):
+        assert "history" not in generation.kwargs["metadata"]
+
+
+def test_max_history_chars_parsing(hook_module):
+    parse = hook_module.parse_max_history_chars
+    default = hook_module.DEFAULT_MAX_HISTORY_CHARS
+    assert default == 200000
+    assert parse("50000") == 50000
+    assert parse("50000.0") == 50000
+    assert parse("0") == 0
+    assert parse("-1") == default
+    assert parse("lots") == default
+    assert parse("") == default
+
+
+def test_bound_history_keeps_everything_within_budget(hook_module):
+    messages = [{"role": "user", "content": "a"}, {"role": "assistant", "content": "b"}]
+    assert hook_module.bound_history(messages, 0, 10**6) == (messages, 0)
