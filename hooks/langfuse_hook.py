@@ -384,16 +384,40 @@ try:
 except Exception:
     LangfuseMedia = None
 
+PLUGIN_VERSION_HEADER = "x-cc-langfuse-plugin-version"
+
+
+def read_plugin_version() -> str:
+    """The version in this plugin's manifest, or "unknown"."""
+    manifest = Path(__file__).resolve().parent.parent / ".claude-plugin" / "plugin.json"
+    try:
+        version = json.loads(manifest.read_text(encoding="utf-8")).get("version")
+    except Exception:
+        return "unknown"
+    return version if isinstance(version, str) and version else "unknown"
+
+
 def create_langfuse_client(config: LangfuseConfig) -> Optional[Langfuse]:
     # With capture off, stop the SDK from uploading base64 images it finds
     # in span payloads on its own. The SDK reads an empty value as enabled.
     if not CAPTURE_IMAGES and not os.environ.get("LANGFUSE_MEDIA_UPLOAD_ENABLED"):
         os.environ["LANGFUSE_MEDIA_UPLOAD_ENABLED"] = "false"
+    # The plugin version goes out as a request header on every export, so a
+    # self-hosted proxy can turn away outdated clients, and as the trace
+    # release unless LANGFUSE_RELEASE sets one, so traces show which build
+    # wrote them.
+    plugin_version = read_plugin_version()
+    client_kwargs: Dict[str, Any] = {
+        "additional_headers": {PLUGIN_VERSION_HEADER: plugin_version},
+    }
+    if not os.environ.get("LANGFUSE_RELEASE"):
+        client_kwargs["release"] = f"claude-observability-plugin@{plugin_version}"
     try:
         return Langfuse(
             public_key=config.public_key,
             secret_key=config.secret_key,
             host=config.host,
+            **client_kwargs,
         )
     except Exception as e:
         info(f"Langfuse client creation failed ({type(e).__name__}: {e}); tracing disabled for this turn")

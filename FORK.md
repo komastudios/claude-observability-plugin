@@ -12,6 +12,10 @@ Changes against upstream:
   history; see upstream PR #80). Mirrors `max_history_chars` of the Codex
   plugin, but the budget covers the whole input, including the steps of the
   current turn.
+- Every export carries the header `x-cc-langfuse-plugin-version: <version>`,
+  and traces get `release = claude-observability-plugin@<version>` unless
+  `LANGFUSE_RELEASE` is set. The proxy in front of Langfuse can then reject
+  clients without the header, and ClickHouse shows which build wrote what.
 
 The plugin and marketplace names are unchanged on purpose, so the plugin id
 stays `langfuse-observability@langfuse-observability` and existing
