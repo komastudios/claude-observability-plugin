@@ -16,6 +16,9 @@ Changes against upstream:
   and traces get `release = claude-observability-plugin@<version>` unless
   `LANGFUSE_RELEASE` is set. The proxy in front of Langfuse can then reject
   clients without the header, and ClickHouse shows which build wrote what.
+  The SDK sends the release as the OTel resource attribute
+  `langfuse.release`; Langfuse 4.36 keeps it in observation metadata as
+  `resourceAttributes.langfuse.release` and leaves the `release` field empty.
 
 The plugin and marketplace names are unchanged on purpose, so the plugin id
 stays `langfuse-observability@langfuse-observability` and existing
