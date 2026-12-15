@@ -68,6 +68,20 @@ and the generation's `history.omitted_messages` metadata records how many were
 dropped. The user message of the current turn is always kept. `0` turns the
 history off, and each input then shows only the messages new to that call.
 
+The hook reads the history backwards from the end of the transcript, only as
+far as the cap needs. When it stops before the start of the file, it cannot
+know how many messages came earlier: the marker then reads "earlier messages
+omitted", and the metadata has `history.kept_messages` and
+`history.earlier_messages_omitted` instead of the counts.
+
+## Compression
+
+Exports are sent gzip-compressed, which needs Langfuse server 3.30 or later.
+Set `LANGFUSE_OTEL_COMPRESSION=none` in the environment Claude Code runs in to
+send them uncompressed. When `LANGFUSE_OTEL_COMPRESSION`,
+`OTEL_EXPORTER_OTLP_TRACES_COMPRESSION` or `OTEL_EXPORTER_OTLP_COMPRESSION` is
+set, the hook leaves the choice to it.
+
 ## Updating
 
 Automatic updates are off for marketplaces outside Anthropic's, so you run the

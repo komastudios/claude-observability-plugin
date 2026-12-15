@@ -24,7 +24,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 
 # ----------------- Configuration -----------------
@@ -167,8 +167,15 @@ def _resolve_state_dir() -> Tuple[Path, str]:
 
 STATE_DIR, _STATE_DIR_WARNING = _resolve_state_dir()
 LOG_FILE = STATE_DIR / "langfuse_hook.log"
+# Legacy single state file shared by all sessions. Read once, split into
+# per-session files (see migrate_legacy_state) and removed.
 STATE_FILE = STATE_DIR / "langfuse_state.json"
 LOCK_FILE = STATE_DIR / "langfuse_state.lock"
+# Session state files, their time to live and how often stale ones are swept.
+SESSION_STATE_DIR_NAME = "langfuse_sessions"
+GC_STAMP_NAME = "langfuse_gc.stamp"
+STATE_TTL = timedelta(days=30)
+GC_INTERVAL = timedelta(days=1)
 
 
 @dataclass
@@ -385,6 +392,11 @@ except Exception:
     LangfuseMedia = None
 
 PLUGIN_VERSION_HEADER = "x-cc-langfuse-plugin-version"
+COMPRESSION_ENV_VARS = (
+    "LANGFUSE_OTEL_COMPRESSION",
+    "OTEL_EXPORTER_OTLP_TRACES_COMPRESSION",
+    "OTEL_EXPORTER_OTLP_COMPRESSION",
+)
 
 
 def read_plugin_version() -> str:
@@ -402,6 +414,13 @@ def create_langfuse_client(config: LangfuseConfig) -> Optional[Langfuse]:
     # in span payloads on its own. The SDK reads an empty value as enabled.
     if not CAPTURE_IMAGES and not os.environ.get("LANGFUSE_MEDIA_UPLOAD_ENABLED"):
         os.environ["LANGFUSE_MEDIA_UPLOAD_ENABLED"] = "false"
+    # Compress span batches with gzip unless a compression variable is set
+    # (LANGFUSE_OTEL_COMPRESSION=none turns it off). Generation inputs repeat
+    # the conversation, so they compress well. Needs Langfuse server 3.30 or
+    # later. Set through the environment, not the client argument, because
+    # SDKs older than the argument ignore the variable instead of failing.
+    if not any(os.environ.get(name) for name in COMPRESSION_ENV_VARS):
+        os.environ["LANGFUSE_OTEL_COMPRESSION"] = "gzip"
     # The plugin version goes out as a request header on every export, so a
     # self-hosted proxy can turn away outdated clients, and as the trace
     # release unless LANGFUSE_RELEASE sets one, so traces show which build
@@ -546,14 +565,6 @@ class FileLock:
 
 
 # ----------------- State file reading and writing -----------------
-def load_hook_state() -> Dict[str, Any]:
-    try:
-        if not STATE_FILE.exists():
-            return {}
-        return json.loads(STATE_FILE.read_text(encoding="utf-8"))
-    except Exception:
-        return {}
-
 def get_session_state_key(session_id: str, transcript_path: str) -> str:
     # stable key even if session_id collides
     raw = f"{session_id}::{transcript_path}"
@@ -582,6 +593,8 @@ class SessionState:
 
 def get_session_state(global_state: Dict[str, Any], key: str) -> SessionState:
     s = global_state.get(key, {})
+    if not isinstance(s, dict):
+        s = {}
     pending_agent_turns = s.get("pending_agent_turns")
     if not isinstance(pending_agent_turns, list):
         pending_agent_turns = []
@@ -621,15 +634,99 @@ def update_session_state(global_state: Dict[str, Any], key: str, session_state: 
         "updated": datetime.now(timezone.utc).isoformat(),
     }
 
-def sweep_stale_session_locks(state: Dict[str, Any], cutoff: datetime) -> None:
-    live = {k[:16] for k in state if isinstance(k, str)}
+
+# Each session keeps its state in its own file, so a firing reads and writes
+# only its own entry: with one shared file, every firing of every session
+# loaded and rewrote the entries of all sessions (tens of MB).
+_SESSION_KEY_CHARS = frozenset("0123456789abcdef")
+
+
+def is_session_state_key(key: Any) -> bool:
+    return isinstance(key, str) and len(key) == 64 and set(key) <= _SESSION_KEY_CHARS
+
+
+def get_session_state_dir() -> Path:
+    return STATE_DIR / SESSION_STATE_DIR_NAME
+
+
+def get_session_state_path(key: str) -> Path:
+    return get_session_state_dir() / f"{key}.json"
+
+
+def _write_json_atomically(path: Path, data: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(data, separators=(",", ":")), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _read_json_object(path: Path) -> Optional[Dict[str, Any]]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except Exception as e:
+        info(f"state file unreadable, starting over ({path}): {type(e).__name__}: {e}")
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def migrate_legacy_state() -> None:
+    """Split the legacy shared state file into per-session files, once.
+
+    Runs under the global lock. Sessions still running an older plugin
+    version keep writing the shared file, so it can come back; an entry then
+    replaces a session file only when it was updated later. Each file gets
+    the entry's update time as its mtime, so the sweep ages migrated sessions
+    like any other. The shared file is removed after every entry was written.
+    """
+    if not STATE_FILE.exists():
+        return
+    legacy = _read_json_object(STATE_FILE) or {}
+    for key, entry in legacy.items():
+        if not is_session_state_key(key) or not isinstance(entry, dict):
+            continue
+        path = get_session_state_path(key)
+        updated = parse_timestamp(entry.get("updated"))
+        if path.exists():
+            current = parse_timestamp((_read_json_object(path) or {}).get("updated"))
+            if current is not None and (updated is None or updated <= current):
+                continue
+        _write_json_atomically(path, entry)
+        if updated is not None:
+            with contextlib.suppress(OSError):
+                os.utime(path, (updated.timestamp(), updated.timestamp()))
+    STATE_FILE.unlink()
+    info(f"migrated {len(legacy)} session(s) from {STATE_FILE} to {get_session_state_dir()}")
+
+
+def load_session_entry(key: str) -> Dict[str, Any]:
+    """The stored state of one session, or {} when it has none yet."""
+    path = get_session_state_path(key)
+    if not path.exists() and STATE_FILE.exists():
+        try:
+            with FileLock(LOCK_FILE):
+                migrate_legacy_state()
+        except Exception as e:
+            info(f"legacy state migration failed: {type(e).__name__}: {e}")
+    return _read_json_object(path) or {}
+
+
+def save_session_entry(key: str, entry: Dict[str, Any]) -> None:
+    try:
+        _write_json_atomically(get_session_state_path(key), entry)
+    except Exception as e:
+        info(f"saving session state failed: {type(e).__name__}: {e}")
+
+
+def sweep_stale_session_locks(live_prefixes: set, cutoff: datetime) -> None:
     try:
         locks = list(STATE_DIR.glob("langfuse_state.*.lock"))
     except OSError:
         return
     for lock in locks:
         stem = lock.name[len("langfuse_state."):-len(".lock")]
-        if len(stem) != 16 or stem in live:
+        if len(stem) != 16 or stem in live_prefixes:
             continue
         try:
             if lock.stat().st_mtime < cutoff.timestamp():
@@ -638,34 +735,53 @@ def sweep_stale_session_locks(state: Dict[str, Any], cutoff: datetime) -> None:
             pass
 
 
-def save_hook_state(state: Dict[str, Any]) -> None:
-    try:
-        # Drop session entries older than 30 days to keep the file bounded.
-        cutoff = datetime.now(timezone.utc) - timedelta(days=30)
-        for k in list(state.keys()):
-            entry = state.get(k)
-            if not isinstance(entry, dict):
-                continue
-            updated = entry.get("updated")
-            if not isinstance(updated, str):
-                continue
-            try:
-                ts = datetime.fromisoformat(updated.replace("Z", "+00:00"))
-            except Exception:
-                continue
-            if ts < cutoff:
-                del state[k]
-        sweep_stale_session_locks(state, cutoff)
-        STATE_DIR.mkdir(parents=True, exist_ok=True)
-        tmp = STATE_FILE.with_suffix(".tmp")
-        tmp.write_text(json.dumps(state, indent=2, sort_keys=True), encoding="utf-8")
-        os.replace(tmp, STATE_FILE)
-    except Exception as e:
-        debug(f"save_hook_state failed: {e}")
+def collect_stale_state(force: bool = False) -> None:
+    """Delete session state files and orphaned locks unused for STATE_TTL.
 
-def save_session_state(global_state: Dict[str, Any], key: str, session_state: SessionState) -> None:
-    update_session_state(global_state, key, session_state)
-    save_hook_state(global_state)
+    Runs at most once per GC_INTERVAL across all sessions: a stamp file's
+    mtime records the last sweep. A sweep that finds the global lock taken
+    is skipped; the next firing tries again.
+    """
+    stamp = STATE_DIR / GC_STAMP_NAME
+    now = time.time()
+
+    def due() -> bool:
+        try:
+            return now - stamp.stat().st_mtime >= GC_INTERVAL.total_seconds()
+        except OSError:
+            return True
+
+    if not force and not due():
+        return
+    try:
+        with FileLock(LOCK_FILE, timeout_s=0.2):
+            if not force and not due():
+                return
+            STATE_DIR.mkdir(parents=True, exist_ok=True)
+            stamp.touch()
+            os.utime(stamp, (now, now))
+            cutoff = datetime.now(timezone.utc) - STATE_TTL
+            live_prefixes = set()
+            removed = 0
+            session_dir = get_session_state_dir()
+            paths = list(session_dir.glob("*.json")) + list(session_dir.glob("*.json.tmp"))
+            for path in paths:
+                try:
+                    if path.stat().st_mtime < cutoff.timestamp():
+                        path.unlink()
+                        removed += 1
+                        continue
+                except OSError:
+                    continue
+                if path.name.endswith(".json"):
+                    live_prefixes.add(path.name[:16])
+            sweep_stale_session_locks(live_prefixes, cutoff)
+            if removed:
+                debug(f"removed {removed} stale session state file(s)")
+    except TimeoutError:
+        return
+    except Exception as e:
+        debug(f"collect_stale_state failed: {type(e).__name__}: {e}")
 
 
 # ----------------- Transcript row parsing -----------------
@@ -1738,6 +1854,12 @@ def get_subagent_transcripts_by_tool_use_id(transcript_path: Path) -> Dict[str, 
         jsonl_path, agent_id = resolved
 
         tool_use_id = metadata.get("toolUseId")
+        if (not isinstance(tool_use_id, str) or not tool_use_id) and metadata.get("isFork") is True:
+            # A fork is started by the user, not by an Agent/Task tool_use,
+            # so no launch carries its name. Looking for one would stream the
+            # whole transcript on every firing and find nothing.
+            debug(f"fork transcript has no launching tool_use, skipping: {meta_path}")
+            continue
         if not isinstance(tool_use_id, str) or not tool_use_id:
             if fallback_tool_use_ids is None:
                 fallback_tool_use_ids = get_agent_launch_tool_use_ids_by_name(transcript_path)
@@ -2199,9 +2321,39 @@ def build_turn_history_messages(turn: Turn) -> List[Dict[str, Any]]:
 
 @dataclass
 class SessionHistory:
-    """Flat ChatML view of the whole transcript, with one index per turn."""
+    """Flat ChatML view of the transcript, with one index per turn.
+
+    complete is False when only the end of the transcript was read: the
+    messages then start at some turn, and the number of earlier messages is
+    unknown.
+    """
     messages: List[Dict[str, Any]] = field(default_factory=list)
     start_index_by_user_row_uuid: Dict[str, int] = field(default_factory=dict)
+    complete: bool = True
+    # Uuids of the rows the history was built from, past a left-out first turn.
+    row_uuids: set = field(default_factory=set)
+
+    def covers(self, user_row_uuids: Any, budget: int) -> bool:
+        """True when every listed row was read and the messages before the
+        earliest listed turn exceed budget, so bound_history cuts them inside
+        what was read and reading further back cannot change an input. A
+        listed row that starts no turn (a prompt without a reply yet) gets
+        no history from the whole file either, so it only has to be read."""
+        if not user_row_uuids or any(uuid not in self.row_uuids for uuid in user_row_uuids):
+            return False
+        starts = [
+            self.start_index_by_user_row_uuid[uuid]
+            for uuid in user_row_uuids
+            if uuid in self.start_index_by_user_row_uuid
+        ]
+        if not starts:
+            return True
+        used = 0
+        for message in self.messages[:min(starts)]:
+            used += history_message_chars(message)
+            if used > budget:
+                return True
+        return False
 
     def prefix_for_turn(self, user_row_uuid: Any) -> Optional[List[Dict[str, Any]]]:
         """All messages before the given turn, or None when the turn is unknown."""
@@ -2222,6 +2374,7 @@ def bound_history(
     messages: List[Dict[str, Any]],
     pinned_index: int,
     budget: int,
+    count_known: bool = True,
 ) -> Tuple[List[Dict[str, Any]], int]:
     """Keep the most recent messages that fit in budget characters.
 
@@ -2231,6 +2384,8 @@ def bound_history(
     fit; everything older is replaced by one system marker. The message at
     pinned_index (the current turn's user message) is always kept, also when
     it is older than the kept tail. Returns the input and the omitted count.
+    With count_known False, messages are only the end of the conversation,
+    and the marker leaves the count out.
     """
     count = len(messages)
     pinned = 0 <= pinned_index < count
@@ -2249,33 +2404,125 @@ def bound_history(
     if pinned and pinned_index < start:
         kept = [messages[pinned_index], *kept]
     omitted = count - len(kept)
+    what = f"{omitted} earlier message(s)" if count_known else "earlier messages"
     marker = {
         "role": "system",
-        "content": f"[{omitted} earlier message(s) omitted from this trace "
+        "content": f"[{what} omitted from this trace "
                    f"to stay within CC_LANGFUSE_MAX_HISTORY_CHARS={budget}]",
     }
     return [marker, *kept], omitted
 
 
-def build_session_history(
-    transcript_path: Path,
-    task_id_to_tool_use_id: Optional[Dict[str, str]] = None,
-) -> Optional[SessionHistory]:
-    """Rebuild the conversation of the whole transcript file as ChatML.
+# Bytes read from the end of the transcript before the history is checked;
+# doubled until the history covers the turns to emit.
+HISTORY_TAIL_INITIAL_BYTES = 4 << 20
+_READ_BACKWARDS_BLOCK_BYTES = 1 << 20
 
-    Reads from byte 0 on purpose: the emission offset only tracks what was
-    exported, while a generation input needs every earlier message.
-    """
-    rows = read_subagent_jsonl(transcript_path)
-    if not rows:
+
+def _parse_jsonl_row(line: bytes) -> Optional[Dict[str, Any]]:
+    if not line.strip():
         return None
-    history = SessionHistory()
-    for turn in build_turns(rows, task_id_to_tool_use_id):
+    try:
+        row = json.loads(line)
+    except Exception:
+        return None
+    return row if isinstance(row, dict) else None
+
+
+def iter_jsonl_rows_backwards(path: Path, end: int) -> Iterator[Tuple[int, Dict[str, Any]]]:
+    """Yield (line start offset, row) for the JSON object lines before byte
+    end, newest first. Blank, malformed and non-object lines are skipped."""
+    with path.open("rb") as handle:
+        position = end
+        head = b""  # Start of a line whose beginning lies before position.
+        while position > 0:
+            size = min(_READ_BACKWARDS_BLOCK_BYTES, position)
+            position -= size
+            handle.seek(position)
+            parts = (handle.read(size) + head).split(b"\n")
+            head = parts[0]
+            starts = []
+            line_start = position + len(head) + 1
+            for line in parts[1:]:
+                starts.append(line_start)
+                line_start += len(line) + 1
+            for line_start, line in zip(reversed(starts), reversed(parts[1:])):
+                row = _parse_jsonl_row(line)
+                if row is not None:
+                    yield line_start, row
+        row = _parse_jsonl_row(head)
+        if row is not None:
+            yield 0, row
+
+
+def build_history_from_rows(
+    rows: List[Dict[str, Any]],
+    task_id_to_tool_use_id: Optional[Dict[str, str]],
+    complete: bool,
+) -> SessionHistory:
+    """ChatML history of rows. Without complete, the rows start somewhere
+    inside the transcript and their first turn may be a fragment, so it is
+    left out: every later turn is assembled exactly as from the whole file,
+    because a user row starts the same turn wherever reading began."""
+    turns = build_turns(rows, task_id_to_tool_use_id)
+    first_row = 0
+    if not complete:
+        turns = turns[1:]
+        if not turns:
+            return SessionHistory(complete=False)
+        first_user_row = turns[0].user_msg
+        first_row = next(index for index, row in enumerate(rows) if row is first_user_row)
+    history = SessionHistory(complete=complete)
+    history.row_uuids = {row.get("uuid") for row in rows[first_row:]}
+    for turn in turns:
         user_row_uuid = turn.user_msg.get("uuid")
         if isinstance(user_row_uuid, str) and user_row_uuid:
             history.start_index_by_user_row_uuid.setdefault(user_row_uuid, len(history.messages))
         history.messages.extend(build_turn_history_messages(turn))
     return history
+
+
+def build_session_history(
+    transcript_path: Path,
+    task_id_to_tool_use_id: Optional[Dict[str, str]] = None,
+    user_row_uuids: Optional[List[Any]] = None,
+) -> Optional[SessionHistory]:
+    """Rebuild the conversation before the given turns as ChatML.
+
+    The emission offset only tracks what was exported, while a generation
+    input needs the earlier messages, up to CC_LANGFUSE_MAX_HISTORY_CHARS.
+    Reads the transcript backwards from its end, in a window that doubles
+    until the messages before the earliest of user_row_uuids exceed that
+    budget, or until the start of the file. Reading the whole file instead
+    took seconds and gigabytes on long sessions, in a hook that Claude Code
+    waits for.
+    """
+    wanted = [uuid for uuid in (user_row_uuids or []) if isinstance(uuid, str) and uuid]
+    try:
+        end = transcript_path.stat().st_size
+        rows_newest_first: List[Dict[str, Any]] = []
+        reader = iter_jsonl_rows_backwards(transcript_path, end)
+        window = HISTORY_TAIL_INITIAL_BYTES
+        while True:
+            reached_start = True
+            for line_start, row in reader:
+                rows_newest_first.append(row)
+                if end - line_start >= window:
+                    reached_start = False
+                    break
+            history = build_history_from_rows(
+                rows_newest_first[::-1], task_id_to_tool_use_id, complete=reached_start
+            )
+            if reached_start or history.covers(wanted, MAX_HISTORY_CHARS):
+                debug(
+                    f"history: read {end - (line_start if rows_newest_first else end)} of {end} bytes, "
+                    f"{len(history.messages)} messages, complete={history.complete}"
+                )
+                return history if rows_newest_first else None
+            window *= 2
+    except Exception as e:
+        info(f"transcript read failed ({transcript_path}): {type(e).__name__}: {e}")
+        return None
 
 
 # ---- Tool observations ----
@@ -2757,7 +3004,8 @@ def emit_turn_observations(langfuse: Langfuse, parent_otel_span: Any, turn: Turn
                            subagent_transcripts_by_tool_use_id: Optional[Dict[str, Dict[str, Any]]] = None,
                            cursor: Optional[EmissionCursor] = None,
                            workflow_agent_transcripts_by_run_id: Optional[WorkflowAgentTranscriptsByRunId] = None,
-                           history_prefix: Optional[List[Dict[str, Any]]] = None) -> Optional[datetime]:
+                           history_prefix: Optional[List[Dict[str, Any]]] = None,
+                           history_complete: bool = True) -> Optional[datetime]:
     """Emit a turn's generations and tool observations under an existing span.
 
     The full turn is always walked so cross-observation context (generation
@@ -2840,12 +3088,21 @@ def emit_turn_observations(langfuse: Langfuse, parent_otel_span: Any, turn: Turn
         )
         if history_messages is not None:
             bounded_input, omitted = bound_history(
-                history_messages, user_message_index, MAX_HISTORY_CHARS
+                history_messages, user_message_index, MAX_HISTORY_CHARS,
+                count_known=history_complete,
             )
             generation_kwargs["input"] = bounded_input
-            history_metadata: Dict[str, Any] = {"messages": len(history_messages)}
-            if omitted:
-                history_metadata["omitted_messages"] = omitted
+            history_metadata: Dict[str, Any]
+            if history_complete:
+                history_metadata = {"messages": len(history_messages)}
+                if omitted:
+                    history_metadata["omitted_messages"] = omitted
+            else:
+                # Only the end of the transcript was read: the total and the
+                # omitted count are unknown.
+                history_metadata = {"kept_messages": len(bounded_input) - (1 if omitted else 0)}
+                if omitted:
+                    history_metadata["earlier_messages_omitted"] = True
             generation_kwargs["metadata"]["history"] = history_metadata
         generation_start_timestamp = previous_timestamp or assistant_timestamp
         # A generation is only complete when its emitted form cannot change
@@ -3300,7 +3557,8 @@ def emit_turn(langfuse: Langfuse, session_id: str, turn_num: int,
               trace_seed: Optional[str] = None,
               parent_context: Optional[Tuple[str, str]] = None,
               workflow_agent_transcripts_by_run_id: Optional[WorkflowAgentTranscriptsByRunId] = None,
-              history_prefix: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
+              history_prefix: Optional[List[Dict[str, Any]]] = None,
+              history_complete: bool = True) -> Dict[str, Any]:
     """Emit a turn, resuming from prior firings' progress.
 
     With no progress and close=True this is the classic one-shot emission.
@@ -3360,6 +3618,7 @@ def emit_turn(langfuse: Langfuse, session_id: str, turn_num: int,
             cursor=cursor,
             workflow_agent_transcripts_by_run_id=workflow_agent_transcripts_by_run_id,
             history_prefix=history_prefix,
+            history_complete=history_complete,
         )
         if trace_span is not None:
             # The root exports exactly once: end time and output are the
@@ -3430,6 +3689,7 @@ def emit_and_close_ready_turns(
                     if session_history is not None
                     else None
                 ),
+                history_complete=session_history is None or session_history.complete,
             )
         except Exception as e:
             # Log at INFO so SDK incompatibilities (and other emit failures)
@@ -3500,6 +3760,7 @@ def emit_ready_observations_of_open_turn(
                 if session_history is not None
                 else None
             ),
+            history_complete=session_history is None or session_history.complete,
         )
         session_state.turn_progress[user_row_uuid] = progress
     except Exception as e:
@@ -3516,9 +3777,7 @@ def emit_new_turns_from_transcript(
     key = get_session_state_key(session_id, str(transcript_path))
 
     with FileLock(get_session_lock_path(key)):
-        with FileLock(LOCK_FILE):
-            state = load_hook_state()
-        session_state = get_session_state(state, key)
+        session_state = get_session_state({key: load_session_entry(key)}, key)
 
         subagent_transcripts_by_tool_use_id = get_subagent_transcripts_by_tool_use_id(transcript_path)
         if subagent_transcripts_by_tool_use_id:
@@ -3534,12 +3793,14 @@ def emit_new_turns_from_transcript(
             session_id=session_id,
         )
 
-        # One full-file pass per firing serves every turn emitted below.
+        # One history read per firing serves every turn emitted below.
         session_history = None
-        if turns or session_state.open_turn:
+        if MAX_HISTORY_CHARS > 0 and (turns or session_state.open_turn):
             session_history = build_session_history(
                 transcript_path,
                 get_task_id_to_tool_use_id(subagent_transcripts_by_tool_use_id),
+                user_row_uuids=[turn.user_msg.get("uuid") for turn in turns]
+                + [session_state.open_turn.get("user_row_uuid")],
             )
 
         emitted = 0
@@ -3586,10 +3847,11 @@ def emit_new_turns_from_transcript(
         # duplicate window): progress is persisted before the SDK flush in
         # main(); a dropped flush leaves emitted_keys pointing at spans that
         # never reached the server.
-        with FileLock(LOCK_FILE):
-            state = load_hook_state()
-            save_session_state(state, key, session_state)
+        entries: Dict[str, Any] = {}
+        update_session_state(entries, key, session_state)
+        save_session_entry(key, entries[key])
 
+    collect_stale_state()
     return emitted
 
 

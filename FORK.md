@@ -20,6 +20,27 @@ Changes against upstream:
   `langfuse.release`; Langfuse 4.36 keeps it in observation metadata as
   `resourceAttributes.langfuse.release` and leaves the `release` field empty.
 
+- The Stop hook no longer reads the whole transcript on every firing. It took
+  seconds and gigabytes of memory on long sessions, and Claude Code waits for
+  it ("running stop hooks"). Three changes:
+  - The generation history is read backwards from the end of the transcript,
+    only as far as `CC_LANGFUSE_MAX_HISTORY_CHARS` needs (upstream 1.2.0
+    rebuilt it from the whole file). Inputs are unchanged. When the read
+    stops before the start of the file, the omitted count is unknown, and the
+    marker and metadata say so.
+  - A fork's subagent transcript (`isFork` in its meta, no `toolUseId`) no
+    longer triggers a scan of the whole transcript for a launching tool call
+    with its name. Forks are started by the user, so the scan found nothing.
+  - Each session keeps its state in `<state dir>/langfuse_sessions/<key>.json`
+    instead of one shared `langfuse_state.json`, which every firing loaded and
+    rewrote in full. The shared file is split up and removed on first use. A
+    sweep, at most once a day, deletes session files unused for 30 days and
+    their orphaned lock files.
+- Exports are gzip-compressed unless a compression variable is set
+  (`LANGFUSE_OTEL_COMPRESSION=none` turns it off). Our server runs Langfuse
+  4.36; gzip needs 3.30 or later. Before this, each host had to set the
+  variable in its `~/.claude/settings.json`.
+
 The plugin and marketplace names are unchanged on purpose, so the plugin id
 stays `langfuse-observability@langfuse-observability` and existing
 `pluginConfigs` / `pluginSecrets` entries keep applying after a client switches
